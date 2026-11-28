@@ -1,28 +1,4 @@
-"""DuckAI2API - OpenAI + Anthropic compatible relay for Duck.ai chat & images.
-
-Duck.ai gates its backend behind a behavioral anti-bot challenge that cannot be
-replayed server-side, so the relay drives a real headless Chrome (see duckai.py).
-Endpoints:
-  - POST /v1/chat/completions     (OpenAI)
-  - POST /v1/responses            (OpenAI Responses)
-  - POST /v1/messages             (Anthropic)
-  - POST /v1/images/generations   (OpenAI Images; Luna's native GenerateImage)
-  - GET  /v1/images/content/{id}  (relay-cached image bytes)
-  - GET  /v1/models, GET /health
-
-Env:
-  DUCKAI_API_KEY       bearer token required on requests (empty = open)
-  DUCKAI_BASE          duck.ai host (default https://duck.ai)
-  DUCKAI_PROXY         optional proxy for the browser (http/https/socks5)
-  DUCKAI_PROXIES       comma-separated proxy pool (overrides DUCKAI_PROXY)
-  DUCKAI_MODEL         default model when the client omits one (gpt-5.6-luna)
-  DUCKAI_NEW_CHAT      "1" to start a fresh chat per request (default: reuse session)
-  DUCKAI_TOOL_ROUTING  "1" to enable experimental intent->tool synthesis (default off)
-  DUCKAI_CHROME_PATH   override the Chrome binary path
-  PORT                 server port (default 8080)
-"""
 from __future__ import annotations
-
 import asyncio
 import base64
 import json
@@ -32,7 +8,6 @@ import time
 from collections import deque
 from typing import Any, List, Optional, Union
 from uuid import uuid4
-
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -51,15 +26,8 @@ from tools import split_text_and_tool
 from toolrouter import has_tool_result, route_intent
 
 load_dotenv()
-
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("duckai2api")
-
-# ---------------------------------------------------------------------------
-# In-memory log tail, for the dashboard's Logs tab. Keeps the last 500 records
-# so a failure is inspectable in the browser without tailing server.log. The
-# ring buffer is the only copy - server.log remains the durable record.
-# ---------------------------------------------------------------------------
 LOG_BUFFER: deque = deque(maxlen=500)
 
 
@@ -73,27 +41,20 @@ class _TailHandler(logging.Handler):
                 "logger": record.name,
                 "message": record.getMessage(),
             })
-        except Exception:  # noqa: BLE001 - logging must never raise
+        except Exception:
             pass
 
 
 _tail = _TailHandler()
-# Attached to uvicorn's loggers too: the failures that matter (ban responses,
-# transport death) surface there, not under "duckai2api".
 for _name in ("duckai2api", "uvicorn", "uvicorn.error", "uvicorn.access"):
     logging.getLogger(_name).addHandler(_tail)
 logging.getLogger().addHandler(_tail)
 
 API_KEY = os.getenv("DUCKAI_API_KEY", "").strip()
-# Single proxy (DUCKAI_PROXY) or a comma-separated pool (DUCKAI_PROXIES).
-# A pool lets the relay rotate past Duck.ai's per-IP ERR_BN_LIMIT bans.
 _proxy_pool = os.getenv("DUCKAI_PROXIES", "").strip() or os.getenv("DUCKAI_PROXY", "").strip()
 PROXIES = [p.strip() for p in _proxy_pool.split(",") if p.strip()] or None
 DEFAULT = os.getenv("DUCKAI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
 NEW_CHAT = os.getenv("DUCKAI_NEW_CHAT", "0").strip() == "1"
-# Intent->tool synthesis is a gamble for agent clients (WorkBuddy/Claude Code
-# always send tools + a huge context; a regex mis-hit returns content:null and
-# the IDE reports "no response from model"). Off by default; opt in per deploy.
 TOOL_ROUTING = os.getenv("DUCKAI_TOOL_ROUTING", "0").strip() == "1"
 PORT = int(os.getenv("PORT", "8080"))
 _BOOT_TS = time.time()
@@ -108,17 +69,7 @@ def _created() -> int:
     return int(time.time())
 
 
-# resolve_model is imported from duckai (single source of truth for model mapping).
-
-
-# ---------------------------------------------------------------------------
-# Anthropic message helpers
-# ---------------------------------------------------------------------------
 def _anthropic_block_text(content: Any) -> str:
-    """Flatten an Anthropic content field (str or list of blocks) to text.
-
-    Image/tool blocks are skipped - Duck.ai only consumes text.
-    """
     if content is None:
         return ""
     if isinstance(content, str):
@@ -133,19 +84,17 @@ def _anthropic_block_text(content: Any) -> str:
                 if btype == "text":
                     parts.append(block.get("text", ""))
                 elif btype == "image":
-                    # cannot be forwarded to duck.ai; ignore
                     continue
                 elif btype == "tool_result":
                     inner = block.get("content", "")
                     if isinstance(inner, str):
-                        parts.append(f"[tool_result {block.get('tool_use_id','')}]: {inner}")
+                        parts.append(f"[tool_result {block.get('tool_use_id', '')}]: {inner}")
                     elif isinstance(inner, list):
-                        parts.append(f"[tool_result {block.get('tool_use_id','')}]: {_anthropic_block_text(inner)}")
+                        parts.append(f"[tool_result {block.get('tool_use_id', '')}]: {_anthropic_block_text(inner)}")
                 elif btype == "tool_use":
-                    # replay the model's prior call so context stays consistent
                     parts.append(
-                        f'[tool_call name="{block.get("name","")}"] '
-                        f"{json.dumps(block.get('input',{}), ensure_ascii=False)}"
+                        f'[tool_call name="{block.get("name", "")}"] '
+                        f"{json.dumps(block.get('input', {}), ensure_ascii=False)}"
                     )
                 elif btype == "input_json_delta" and "partial_json" in block:
                     parts.append(block.get("partial_json", ""))
@@ -158,12 +107,6 @@ def _role_label(role: str) -> str:
 
 
 def flatten_conversation(system: Any, messages: List[dict]) -> str:
-    """Flatten system + EVERY turn into one duck.ai prompt string.
-
-    Duck.ai is single-turn (one textarea send), so multi-turn context must be
-    re-sent in full on every request. Claude Code ships the entire messages[]
-    each turn; we preserve all of it (role-labelled) so the model stays coherent.
-    """
     parts: List[str] = []
     if system:
         sys_text = _anthropic_block_text(system)
@@ -173,7 +116,6 @@ def flatten_conversation(system: Any, messages: List[dict]) -> str:
         role = m.get("role", "user")
         text = _anthropic_block_text(m.get("content", ""))
         if role == "tool":
-            # OpenAI tool-result message: feed the tool output as context
             tool_id = m.get("tool_call_id", "")
             label = f"[tool_result {tool_id}]"
         else:
@@ -184,7 +126,6 @@ def flatten_conversation(system: Any, messages: List[dict]) -> str:
 
 
 def _to_anthropic_tool(openai_tool: dict) -> dict:
-    """Convert an OpenAI tool spec ({type:function, function:{...}}) to Anthropic shape."""
     if openai_tool.get("type") == "function" and "function" in openai_tool:
         fn = openai_tool["function"]
         return {
@@ -196,34 +137,18 @@ def _to_anthropic_tool(openai_tool: dict) -> dict:
 
 
 def build_anthropic_prompt(system: Any, messages: List[dict]) -> str:
-    """Combine system + full conversation into a single duck.ai prompt string."""
     return flatten_conversation(system, messages)
 
 
-# ---------------------------------------------------------------------------
-# App + session
-# ---------------------------------------------------------------------------
 app = FastAPI(title="DuckAI2API")
 
-import dashboard  # noqa: E402  - dashboard reads main's globals, so import after them
+import dashboard
 app.include_router(dashboard.router)
 
 _sessions: dict = {}
 
 
 async def _drain_then_exit() -> None:
-    """Wait for in-flight requests, close the browsers, then exit.
-
-    This is what the dashboard's Stop button drives. It does the work uvicorn's
-    own Ctrl-C path would do, but without reaching into uvicorn: the app object
-    is imported from inside Server.serve(), so by the time this module runs
-    there is no Server instance to set should_exit on, and signalling our own
-    PID is not a substitute (on Windows os.kill SIGINT is TerminateProcess,
-    which skips the shutdown hook and strands Chrome).
-
-    Bounded so a wedged stream cannot hold the process open forever; the exit is
-    forced once the grace period lapses, which is better than never exiting.
-    """
     import os
     deadline = time.monotonic() + 10
     while _active_requests > 0 and time.monotonic() < deadline:
@@ -236,16 +161,6 @@ async def _drain_then_exit() -> None:
 
 
 class _ActiveRequestTracker:
-    """Count requests that have started but not finished sending.
-
-    Pure ASGI on purpose. An @app.middleware("http") would not do: Starlette's
-    BaseHTTPMiddleware returns from call_next as soon as the response object
-    exists, so its finally fires while a StreamingResponse is still going out -
-    measured at 2.45s early on a 6-chunk stream. _drain_then_exit would read a
-    count of zero and exit mid-answer, cutting the user off mid-sentence.
-    Watching the final http.response.body instead marks the real end of a
-    request, streaming or not.
-    """
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -260,13 +175,8 @@ class _ActiveRequestTracker:
         released = False
 
         async def counting_send(message) -> None:
-            # `global` is needed here too, not just in __call__: a nested
-            # function that assigns _active_requests makes it local to itself,
-            # and the += would raise UnboundLocalError.
             global _active_requests
             nonlocal released
-            # more_body is True for every chunk but the last; that last one is
-            # the only reliable "this request is done" signal.
             if message["type"] == "http.response.body" and not message.get("more_body", False):
                 released = True
                 _active_requests -= 1
@@ -276,8 +186,6 @@ class _ActiveRequestTracker:
             await self.app(scope, receive, counting_send)
         finally:
             if not released:
-                # The request errored or the client vanished before the last
-                # body, so nothing above released the slot.
                 _active_requests -= 1
 
 
@@ -293,54 +201,52 @@ async def get_session(model: str) -> DuckAISession:
 
 @app.on_event("startup")
 async def _prewarm_default_model() -> None:
-    """Warm a browser+page during boot so the first request skips ~10s of setup.
-
-    Runs against the default model only. A prewarm failure is logged and
-    ignored: the lazy path in get_session still works, so the server stays up
-    even if Chrome is missing or the network is down.
-    """
     try:
         sess = await get_session(DEFAULT)
         await sess.prewarm()
-    except Exception as e:  # never block boot on a warmup problem
+    except Exception as e:
         logger.warning("startup prewarm skipped: %s", e)
 
 
 @app.on_event("shutdown")
 async def _close_sessions() -> None:
-    """Close every browser on the way out.
-
-    Without this the Playwright driver and its Chrome processes are orphaned:
-    _BrowserSession.close() only ever ran on an explicit close() that nothing
-    called. Browsers are per-model, so this closes them all.
-    """
     for model, sess in list(_sessions.items()):
         try:
             await sess.close()
             logger.info("closed session %s", model)
-        except Exception as e:  # noqa: BLE001 - shutdown must always complete
+        except Exception as e:
             logger.warning("close failed for %s: %s", model, e)
 
 
-# Live catalog from GET /duckchat/v1/models (public). Falls back to the static
-# MODEL_LABELS snapshot when Duck.ai is unreachable; ids resolve_model() has never
-# seen are passed through, so new models work before this file is updated.
 CATALOG_TTL = 3600.0
+catalog_retry = 30.0
 _catalog: List[dict] = []
 _catalog_ts = 0.0
+_catalog_fail_ts = 0.0
 
 
 async def get_catalog() -> List[dict]:
-    global _catalog, _catalog_ts
+    global _catalog, _catalog_ts, _catalog_fail_ts
     now = time.time()
     if _catalog and now - _catalog_ts < CATALOG_TTL:
         return _catalog
+    if now - _catalog_fail_ts < catalog_retry:
+        return _catalog
+    models: List[dict] = []
     try:
-        models = await asyncio.to_thread(fetch_model_catalog)
-        if models:
-            _catalog, _catalog_ts = models, now
-    except Exception as e:  # noqa: BLE001 - catalog is best-effort, never fatal
-        logger.warning("model catalog fetch failed: %s", e)
+        sess = await get_session(DEFAULT)
+        models = await sess.fetch_models()
+    except Exception as e:
+        logger.warning("model catalog via browser failed: %s", e)
+        try:
+            proxy = PROXIES[0] if PROXIES else None
+            models = await asyncio.to_thread(fetch_model_catalog, 10.0, proxy)
+        except Exception as err:
+            logger.warning("model catalog direct fetch failed: %s", err)
+    if models:
+        _catalog, _catalog_ts, _catalog_fail_ts = models, now, 0.0
+    else:
+        _catalog_fail_ts = now
     return _catalog
 
 
@@ -351,19 +257,12 @@ def require_key(authorization: str = Header(default="")) -> None:
         raise HTTPException(status_code=401, detail="invalid API key")
 
 
-# Duck.ai's chat body carries native fields the free web UI toggles expose:
-#   reasoningEffort  ("none"|"low"|"medium", per model's supportedReasoningEffort)
-#   canUseTools / metadata.toolChoice        (WebSearch / image gen etc.)
-# We patch them onto the app's own outgoing request (duckai.body rewrite), which
-# auto-disables process-wide if the server ever binds its challenge to the body.
 _REASONING_MAP = {"minimal": "none", "none": "none", "low": "low", "medium": "medium", "high": "medium"}
 
 
 def build_rewrite(model: Optional[str] = None, reasoning_effort: Optional[str] = None, thinking: bool = False, duckai: Optional[dict] = None) -> Optional[dict]:
     rw: dict = {}
     if model:
-        # Force the page's own chat body onto the requested model. The UI ships
-        # Luna by default, so without this the model arg was purely decorative.
         rw["model"] = model
     if isinstance(duckai, dict):
         if duckai.get("reasoningEffort"):
@@ -381,9 +280,6 @@ def build_rewrite(model: Optional[str] = None, reasoning_effort: Optional[str] =
     return rw or None
 
 
-# ---------------------------------------------------------------------------
-# OpenAI protocol
-# ---------------------------------------------------------------------------
 class ChatMessage(BaseModel):
     role: str
     content: Union[str, List[Any]]
@@ -411,7 +307,6 @@ async def _openai_stream(session: DuckAISession, prompt: str, model: str, chat_i
         }
 
     try:
-        # Strict OpenAI clients expect the first chunk's delta to carry role.
         yield f"data: {json.dumps(chunk_obj({'role': 'assistant', 'content': ''}, None))}\n\n"
         async for token in session.send_stream(prompt, rewrite=rewrite):
             yield f"data: {json.dumps(chunk_obj({'content': token}, None))}\n\n"
@@ -420,9 +315,10 @@ async def _openai_stream(session: DuckAISession, prompt: str, model: str, chat_i
     except (DuckAIRateLimit, DuckAIError) as e:
         err = {"error": {"message": str(e), "type": "server_error"}}
         yield f"data: {json.dumps(err)}\n\n"
-    except Exception as e:  # noqa: BLE001 - never let the SSE connection die uncleanly
+    except Exception as e:
         err = {"error": {"message": f"stream failed: {e}", "type": "server_error"}}
         yield f"data: {json.dumps(err)}\n\n"
+
 
 @app.post("/v1/chat/completions", dependencies=[Depends(require_key)])
 async def chat_completions(request: ChatCompletionRequest):
@@ -448,8 +344,6 @@ async def chat_completions(request: ChatCompletionRequest):
         (json.dumps(turns[-1]["content"], ensure_ascii=False)[:160] if turns else ""),
     )
 
-    # Relay-side tool routing: synthesise a tool_calls block from the user's
-    # intent (Duck.ai cannot emit one). Skip when a tool_result is already present.
     if TOOL_ROUTING and request.tools and not has_tool_result(turns):
         routed = route_intent(turns, request.tools)
         if routed is not None:
@@ -513,16 +407,7 @@ async def chat_completions(request: ChatCompletionRequest):
     }
 
 
-# OpenAI Responses API (/v1/responses)
-# ---------------------------------------------------------------------------
 def _responses_input_text(inp):
-    """Flatten a Responses API `input` into a full multi-turn duck.ai prompt.
-
-    `input` may be a string, or a list of items:
-      - {"role": "user"|"system"|"assistant", "content": str | [blocks]}
-      - {"type": "message", "role": ..., "content": str | [blocks]}
-    Every turn is preserved (role-labelled) so multi-turn stays coherent.
-    """
     if inp is None:
         return ""
     if isinstance(inp, str):
@@ -544,13 +429,13 @@ def _responses_input_text(inp):
         return "\n\n".join(parts).strip()
     return str(inp).strip()
 
+
 @app.post("/v1/responses", dependencies=[Depends(require_key)])
 async def openai_responses(request: Request):
     raw = await request.json()
     model = resolve_model(raw.get("model"))
     tools = raw.get("tools") or []
     prompt = _responses_input_text(raw.get("input"))
-    # Relay-side tool routing: synthesise a function_call from the user's intent.
     if TOOL_ROUTING and tools:
         resp_items = raw.get("input") or []
         route_msgs = []
@@ -641,7 +526,7 @@ async def openai_responses(request: Request):
         except (DuckAIRateLimit, DuckAIError) as e:
             yield f"data: {json.dumps({'type': 'error', 'error': {'message': str(e), 'type': 'server_error'}})}\n\n"
             return
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             yield f"data: {json.dumps({'type': 'error', 'error': {'message': f'stream failed: {e}', 'type': 'server_error'}})}\n\n"
             return
         yield f"data: {json.dumps({'type': 'response.completed', 'response': {'id': resp_id, 'object': 'response', 'status': 'completed', 'model': model, 'output': []}})}\n\n"
@@ -650,14 +535,6 @@ async def openai_responses(request: Request):
 
 
 def _build_anthropic_message(msg_id: str, model: str, result: str, tool_use=None) -> dict:
-    """Build an Anthropic message response.
-
-    - If `tool_use` (a RoutedToolCall from the relay router) is given, emit a
-      tool_use content block and stop_reason="tool_use" WITHOUT calling Duck.ai.
-    - Else if the model emitted a <tool_call> envelope (never happens on Duck.ai,
-      kept for completeness), parse it.
-    - Else return a plain text block.
-    """
     if tool_use is not None:
         return {
             "id": msg_id,
@@ -707,9 +584,6 @@ def _build_anthropic_message(msg_id: str, model: str, result: str, tool_use=None
     }
 
 
-# ---------------------------------------------------------------------------
-# Anthropic protocol
-# ---------------------------------------------------------------------------
 @app.get("/v1/models", dependencies=[Depends(require_key)])
 async def list_models():
     catalog = await get_catalog()
@@ -756,9 +630,6 @@ async def anthropic_messages(request: Request):
     tools = raw.get("tools") or []
     messages = raw.get("messages") or []
     prompt = build_anthropic_prompt(system, messages)
-    # Relay-side tool routing: Duck.ai cannot emit tool calls, so the relay
-    # synthesizes a tool_use block from the user's intent. Skip routing when the
-    # client is already returning a tool_result (mid-loop) - then we just answer.
     if TOOL_ROUTING and tools and not has_tool_result(messages):
         routed = route_intent(messages, tools)
         if routed is not None:
@@ -812,7 +683,7 @@ async def anthropic_messages(request: Request):
         except (DuckAIRateLimit, DuckAIError) as e:
             yield _sse("error", {"type": "error", "error": {"type": "rate_limit_error", "message": str(e)}})
             return
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             yield _sse("error", {"type": "error", "error": {"type": "api_error", "message": f"stream failed: {e}"}})
             return
         yield _sse("content_block_stop", {"type": "content_block_stop", "index": 0})
@@ -837,14 +708,7 @@ def _anthropic_error(status: int, etype: str, message: str):
     )
 
 
-# ---------------------------------------------------------------------------
-# Images protocol (OpenAI-compatible /v1/images/generations)
-# Duck.ai has no dedicated image API; GPT-5.6 Luna's chat turn natively invokes a
-# GenerateImage tool (backend "GPT Image 2"). We drive that turn and return the
-# base64 JPEG the SSE success-frame carries. Generated bytes are cached in-memory
-# so `response_format:"url"` can hand back a stable local URL.
-# ---------------------------------------------------------------------------
-_IMAGES: dict = {}          # img_id -> {"bytes": bytes, "mime": str}
+_IMAGES: dict = {}
 _IMAGE_CAP = 50
 
 
@@ -853,7 +717,7 @@ def _store_image(b64: str) -> str:
     mime = "image/jpeg" if b64.startswith("/9j/") else "image/png" if b64.startswith("iVBOR") else "image/png"
     img_id = f"img_{uuid4().hex[:24]}"
     _IMAGES[img_id] = {"bytes": raw, "mime": mime}
-    while len(_IMAGES) > _IMAGE_CAP:  # FIFO eviction
+    while len(_IMAGES) > _IMAGE_CAP:
         _IMAGES.pop(next(iter(_IMAGES)))
     return img_id
 
@@ -897,15 +761,6 @@ async def images_generations(request: ImageRequest):
 @app.get("/v1/images/content/{img_id}")
 async def images_content(img_id: str, request: Request,
                          authorization: str = Header(default="")):
-    """Serve a generated image by id.
-
-    Takes the key from the Authorization header, falling back to a `key` query
-    param. The fallback exists because a browser cannot attach a header to an
-    <img src>: the dashboard renders results that way, and requiring the header
-    would leave the UI unable to show its own images. An img_id is a uuid4
-    prefix, so it is not guessable - the param is a second path to the same
-    secret, not a hole in it.
-    """
     if API_KEY:
         ok = authorization.startswith("Bearer ") and authorization.split(" ", 1)[1] == API_KEY
         if not ok:
@@ -924,3 +779,4 @@ async def health():
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=PORT)
+  

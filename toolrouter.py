@@ -1,35 +1,9 @@
-"""Relay-side tool routing for Duck.ai (which has NO native tool-calling).
-
-WHY THIS EXISTS
----------------
-Duck.ai's web models (GPT/Claude free tier) never emit tool-call markup, no matter
-how the prompt is phrased (verified across 10 live requests: 3 formats x 3 models).
-This module bridges that gap WITHOUT executing tools on the server (the agent
-already has filesystem/shell access and sandboxing):
-
-  Agent --tools=[Read,Bash,...]--> relay detects intent --> returns tool_use block
-  Agent executes locally, sends tool_result back
-  relay injects tool_result as context --> Duck.ai answers grounded
-
-The relay only SYNTHESIZES the tool_use block from the user's request; it never
-runs the tool. This is the safe, agent-compatible shape.
-
-INTENT PARSING
---------------
-Agents (Claude Code / Codex / PI) phrase requests very literally ("Read the file
-X", "run `cmd`", "find files matching *.go"). We match the latest user turn
-against each registered tool's intent patterns and extract arguments. If nothing
-matches, we return None and the request flows to Duck.ai as a normal chat.
-"""
 from __future__ import annotations
-
 import os
 import re
 from dataclasses import dataclass
 from typing import List, Optional
 
-# Tools this relay knows how to route. Names match Claude Code's built-ins so
-# agents recognise them. Extend here to add coverage.
 KNOWN_TOOLS = {
     "Read",
     "Write",
@@ -47,10 +21,7 @@ class RoutedToolCall:
     input: dict
 
 
-# --- intent patterns (latest user turn -> (tool_name, arg_extractor)) ---
-
 def _read_args(text: str) -> Optional[dict]:
-    # "read README.md" / "show me the file /path/x" / "cat src/main.go"
     m = re.search(r'\b(?:read|cat|show|open|display|print|view)\b\s+(?:the\s+|me\s+)?(?:file\s+)?[`"\'"]?([^\s`"\'"]+\.\w+|/[^`"\'"\s]+)[`"\'"]?', text, re.IGNORECASE)
     if m:
         return {"file_path": m.group(1)}
@@ -58,11 +29,12 @@ def _read_args(text: str) -> Optional[dict]:
 
 
 def _write_args(text: str) -> Optional[dict]:
-    # "write 'content' to path" / "create file path with ..."
     m = re.search(r'\bwrite\b[^`"\'"]*[`"\'"]?([^\s`"\'"]+\.\w+|/[^`"\'"\s]+)[`"\'"]?', text, re.IGNORECASE)
     if m:
         return {"file_path": m.group(1), "content": ""}
     return None
+
+
 def _edit_args(text: str) -> Optional[dict]:
     m = re.search(r'\bedit\b[^`"\'"]*[`"\'"]?([^\s`"\'"]+\.\w+|/[^`"\'"\s]+)[`"\'"]?', text, re.IGNORECASE)
     if m:
@@ -71,11 +43,9 @@ def _edit_args(text: str) -> Optional[dict]:
 
 
 def _bash_args(text: str) -> Optional[dict]:
-    # fenced shell block: ```sh / ```bash ... ```
     m = re.search(r'```(?:sh|bash|shell|zsh|cmd)?\s*\n(.*?)```', text, re.DOTALL | re.IGNORECASE)
     if m:
         return {"command": m.group(1).strip()}
-    # "run: cmd" / "execute cmd" / "run the command cmd" -> explicit prefix, take as-is
     m = re.search(r'\b(?:run|execute)\b\s*(?:the\s+)?(?:command\s+)?[:`"\'"]?\s*([^`"\'"\n]{2,300})', text, re.IGNORECASE)
     if m:
         cmd = m.group(1).strip().strip('`"\'"')
@@ -84,12 +54,7 @@ def _bash_args(text: str) -> Optional[dict]:
     return None
 
 
-
-
 def _glob_args(text: str) -> Optional[dict]:
-    # "find files matching **/*.py" / "glob **/*.py" / "list all *.md"
-    # grab the first whitespace-delimited token after the keyword that looks
-    # like a glob (contains * or / or is a *.ext pattern).
     m = re.search(
         r'\b(?:glob|find\s+files?\s+matching|list\s+(?:all\s+)?files?\s+matching)\b\s+(\S*[\*\/]\S*|\*\S*|\S+\.\w+)',
         text, re.IGNORECASE,
@@ -98,11 +63,10 @@ def _glob_args(text: str) -> Optional[dict]:
         return {"pattern": m.group(1)}
     return None
 
+
 def _grep_args(text: str) -> Optional[dict]:
-    # quoted: grep "TODO" in src/ | search for 'pattern' in path
     m = re.search(r'\b(?:grep|search\s+for|find)\b[^`"\'"]*?["\']([^"\']+)["\']', text, re.IGNORECASE)
     if not m:
-        # unquoted: grab token(s) between the verb and "in/under/within"
         m = re.search(r'\b(?:grep|search\s+for)\b\s+([^\s`"\'"]+)(?:\s+(?:in|under|within)\s+([`"\'"]?[^\s`"\'"]+[`"\'"]?))?', text, re.IGNORECASE)
         if m:
             pattern = m.group(1)
@@ -122,7 +86,6 @@ def _grep_args(text: str) -> Optional[dict]:
 
 
 def _webfetch_args(text: str) -> Optional[dict]:
-    # "fetch https://..." / "web fetch url"
     m = re.search(r'(https?://[^\s`"\'")\]]+)', text)
     if m and re.search(r'\b(?:fetch|web\s*fetch|open\s+url|visit)\b', text, re.IGNORECASE):
         return {"url": m.group(1)}
@@ -141,7 +104,6 @@ _INTENTS = {
 
 
 def _last_user_text(messages: List[dict]) -> str:
-    """Extract the most recent user-role text from an Anthropic/OpenAI message list."""
     for m in reversed(messages):
         role = m.get("role", "")
         if role not in ("user", "tool"):
@@ -156,7 +118,6 @@ def _last_user_text(messages: List[dict]) -> str:
                     if block.get("type") == "text":
                         parts.append(block.get("text", ""))
                     elif block.get("type") == "tool_result":
-                        # a tool_result turn means the loop already executed; skip routing
                         return ""
                 elif isinstance(block, str):
                     parts.append(block)
@@ -166,12 +127,6 @@ def _last_user_text(messages: List[dict]) -> str:
 
 
 def route_intent(messages: List[dict], tools: List[dict]) -> Optional[RoutedToolCall]:
-    """Decide whether the latest user request maps to a registered tool call.
-
-    `tools` is the client's tool list (Anthropic or OpenAI shape). Only tools whose
-    name is in KNOWN_TOOLS and is actually offered by the client are routed.
-    Returns a RoutedToolCall, or None to fall through to normal chat.
-    """
     if not tools:
         return None
     client_tool_names = set()
@@ -188,7 +143,6 @@ def route_intent(messages: List[dict], tools: List[dict]) -> Optional[RoutedTool
     if not text.strip():
         return None
 
-    # Try known tools in priority order (Bash last so Read/Glob win on overlap).
     order = ["Read", "Glob", "Grep", "Write", "Edit", "WebFetch", "Bash"]
     for name in order:
         if name not in client_tool_names or name not in _INTENTS:
@@ -200,7 +154,6 @@ def route_intent(messages: List[dict], tools: List[dict]) -> Optional[RoutedTool
 
 
 def has_tool_result(messages: List[dict]) -> bool:
-    """True when the client already returned a tool_result (loop is mid-execution)."""
     for m in messages:
         role = m.get("role", "")
         content = m.get("content", "")

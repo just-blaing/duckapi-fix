@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import base64
 import json
 import re
 import time
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 import duckai
+import stats
 from duckai import DuckAIRateLimit, DuckAIError
 
 HERE = Path(__file__).resolve().parent
@@ -80,6 +82,7 @@ async def status():
             "default_model": main.DEFAULT,
             "new_chat": main.NEW_CHAT,
             "tool_routing": main.TOOL_ROUTING,
+            "rewrite_ok": duckai._REWRITE_OK,
             "proxy_count": len(main.PROXIES or []) or 1,
         },
         "warm": {
@@ -97,10 +100,20 @@ async def logs(limit: int = 200):
     return {"records": list(main.LOG_BUFFER)[-max(1, min(limit, 500)):]}
 
 
+class FileIn(BaseModel):
+    name: str
+    mime: str
+    b64: str
+
+
 class ChatTurn(BaseModel):
     model: str
     prompt: str
     stream: bool = True
+    files: List[FileIn] = []
+    effort: Optional[str] = None
+    search: bool = False
+    custom: Optional[str] = None
 
 
 @router.post("/api/chat")
@@ -108,11 +121,19 @@ async def chat(turn: ChatTurn):
     import main
     from duckai import DuckAISession, resolve_model
 
-    if not turn.prompt.strip():
+    if not turn.prompt.strip() and not turn.files:
         raise HTTPException(status_code=400, detail="empty prompt")
 
     model = resolve_model(turn.model)
     session = await main.get_session(model)
+    prompt = turn.prompt.strip() or "Describe the attached file."
+    if turn.custom and turn.custom.strip():
+        prompt = turn.custom.strip() + "\n\n" + prompt
+    duck = {"reasoningEffort": turn.effort} if turn.effort else None
+    rewrite = None
+    if duck or turn.search:
+        rewrite = main.build_rewrite(model=model, duckai=duck, search=turn.search)
+    files = [{"name": f.name, "mime": f.mime, "data": base64.b64decode(f.b64)} for f in turn.files]
     t0 = time.perf_counter()
 
     async def gen():
@@ -120,7 +141,10 @@ async def chat(turn: ChatTurn):
         chunks = 0
         yield f"data: {json.dumps({'type': 'meta', 'model': model})}\n\n"
         try:
-            async for tok in session.send_stream(turn.prompt):
+            async for tok in session.send_stream(prompt, rewrite=rewrite, files=files):
+                if isinstance(tok, duckai.Thought):
+                    yield f"data: {json.dumps({'type': 'thought', 'text': tok})}\n\n"
+                    continue
                 now = time.perf_counter()
                 if first is None:
                     first = now - t0
@@ -138,6 +162,11 @@ async def chat(turn: ChatTurn):
             yield f"data: {json.dumps({'type': 'error', 'message': f'stream failed: {e}'})}\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@router.get("/api/usage")
+async def usage():
+    return {"days": stats.last(14)}
 
 
 class ImageTurn(BaseModel):
@@ -184,11 +213,14 @@ async def models():
                 "access": "free" if "free" in (m.get("accessTier") or []) else "paid",
                 "reasoning_effort": m.get("supportedReasoningEffort") or [],
                 "image_upload": bool(m.get("supportsImageUpload")),
+                "tools": m.get("supportedTools") or [],
+                "file_types": m.get("supportedFileTypes") or [],
             }
             for m in catalog
         ]}
     return {"data": [
-        {"id": mid, "name": label, "access": "unknown", "reasoning_effort": [], "image_upload": False}
+        {"id": mid, "name": label, "access": "unknown", "reasoning_effort": [], "image_upload": False,
+         "tools": [], "file_types": []}
         for mid, label in duckai.MODEL_LABELS.items()
     ]}
 

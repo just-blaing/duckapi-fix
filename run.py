@@ -35,7 +35,6 @@ def port_busy(port: int, host: str = "127.0.0.1") -> bool:
 def ensure_venv() -> Path:
     if py := venv_python():
         return py
-
     print("Creating venv and installing dependencies (first run only)...")
     subprocess.run([sys.executable, "-m", "venv", str(VENV)], check=True)
     py = venv_python()
@@ -76,11 +75,9 @@ def serve(py: Path, port: int, reload: bool) -> int:
     ]
     if reload:
         cmd.append("--reload")
-
     print(f"Starting uvicorn on port {port}...")
     print(f"  dashboard : http://localhost:{port}/")
     print(f"  log file  : {LOG}")
-
     with LOG.open("w", encoding="utf-8", errors="replace") as log:
         proc = subprocess.Popen(
             cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -111,26 +108,22 @@ def main() -> int:
     ap.add_argument("--reload", action="store_true", help="uvicorn autoreload (dev)")
     ap.add_argument("--check", action="store_true", help="setup + port check only, don't boot")
     args = ap.parse_args()
-
+    
     if port_busy(args.port):
         print(f"Port {args.port} is already in use - something else is listening there.")
         print(f"Close it first, or start on another port:  python run.py --port {args.port + 1}")
         return 1
-
     ensure_env()
     py = ensure_venv()
     print(f"Interpreter: {py}")
-
     if args.check:
         print(f"Port {args.port} is free. Setup OK.")
         return 0
-
     if not args.no_browser and not args.reload:
         threading.Thread(
             target=lambda: (wait_healthy(args.port) and webbrowser.open(f"http://localhost:{args.port}/")),
             daemon=True,
         ).start()
-
     return serve(py, args.port, args.reload)
 
 

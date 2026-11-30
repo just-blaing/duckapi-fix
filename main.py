@@ -19,6 +19,7 @@ from duckai import (
     DuckAIRateLimit,
     DuckAISession,
     MODEL_LABELS,
+    Thought,
     fetch_model_catalog,
     resolve_model,
 )
@@ -45,11 +46,16 @@ class _TailHandler(logging.Handler):
             pass
 
 
+class _QuietPolls(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return not any(x in msg for x in ("/api/status", "/api/usage", "/api/logs"))
+
+logging.getLogger("uvicorn.access").addFilter(_QuietPolls())
 _tail = _TailHandler()
 for _name in ("duckai2api", "uvicorn", "uvicorn.error", "uvicorn.access"):
     logging.getLogger(_name).addHandler(_tail)
 logging.getLogger().addHandler(_tail)
-
 API_KEY = os.getenv("DUCKAI_API_KEY", "").strip()
 _proxy_pool = os.getenv("DUCKAI_PROXIES", "").strip() or os.getenv("DUCKAI_PROXY", "").strip()
 PROXIES = [p.strip() for p in _proxy_pool.split(",") if p.strip()] or None
@@ -139,12 +145,9 @@ def _to_anthropic_tool(openai_tool: dict) -> dict:
 def build_anthropic_prompt(system: Any, messages: List[dict]) -> str:
     return flatten_conversation(system, messages)
 
-
 app = FastAPI(title="DuckAI2API")
-
 import dashboard
 app.include_router(dashboard.router)
-
 _sessions: dict = {}
 
 
@@ -188,7 +191,6 @@ class _ActiveRequestTracker:
             if not released:
                 _active_requests -= 1
 
-
 app.add_middleware(_ActiveRequestTracker)
 
 
@@ -216,7 +218,6 @@ async def _close_sessions() -> None:
             logger.info("closed session %s", model)
         except Exception as e:
             logger.warning("close failed for %s: %s", model, e)
-
 
 CATALOG_TTL = 3600.0
 catalog_retry = 30.0
@@ -256,14 +257,46 @@ def require_key(authorization: str = Header(default="")) -> None:
     if not authorization.startswith("Bearer ") or authorization.split(" ", 1)[1] != API_KEY:
         raise HTTPException(status_code=401, detail="invalid API key")
 
-
 _REASONING_MAP = {"minimal": "none", "none": "none", "low": "low", "medium": "medium", "high": "medium"}
 
 
-def build_rewrite(model: Optional[str] = None, reasoning_effort: Optional[str] = None, thinking: bool = False, duckai: Optional[dict] = None) -> Optional[dict]:
+def pull_files(messages: list) -> List[dict]:
+    found = []
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            mime, data = None, None
+            src = b.get("source")
+            if isinstance(src, dict) and src.get("type") == "base64":
+                mime, data = src.get("media_type"), src.get("data")
+            elif b.get("type") in ("image_url", "input_image"):
+                url = b.get("image_url")
+                if isinstance(url, dict):
+                    url = url.get("url")
+                if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
+                    head, data = url.split(";base64,", 1)
+                    mime = head[5:]
+            if not mime or not data:
+                continue
+            try:
+                raw = base64.b64decode(data)
+            except ValueError:
+                continue
+            found.append({"name": f"file{len(found) + 1}.{mime.split('/')[-1]}", "mime": mime, "data": raw})
+    return found
+
+
+def build_rewrite(model: Optional[str] = None, reasoning_effort: Optional[str] = None, thinking: bool = False, duckai: Optional[dict] = None, search: bool = False) -> Optional[dict]:
     rw: dict = {}
     if model:
         rw["model"] = model
+    if search:
+        rw["canUseTools"] = True
+        rw["toolChoice"] = {"WebSearch": True}
     if isinstance(duckai, dict):
         if duckai.get("reasoningEffort"):
             rw["reasoningEffort"] = str(duckai["reasoningEffort"])
@@ -293,10 +326,11 @@ class ChatCompletionRequest(BaseModel):
     top_p: Optional[float] = None
     tools: Optional[List[dict]] = None
     reasoning_effort: Optional[str] = None
+    web_search: Optional[bool] = False
     duckai: Optional[dict] = None
 
 
-async def _openai_stream(session: DuckAISession, prompt: str, model: str, chat_id: str, rewrite: Optional[dict] = None):
+async def _openai_stream(session: DuckAISession, prompt: str, model: str, chat_id: str, rewrite: Optional[dict] = None, files=None):
     def chunk_obj(delta: dict, finish):
         return {
             "id": chat_id,
@@ -308,7 +342,9 @@ async def _openai_stream(session: DuckAISession, prompt: str, model: str, chat_i
 
     try:
         yield f"data: {json.dumps(chunk_obj({'role': 'assistant', 'content': ''}, None))}\n\n"
-        async for token in session.send_stream(prompt, rewrite=rewrite):
+        async for token in session.send_stream(prompt, rewrite=rewrite, files=files):
+            if isinstance(token, Thought):
+                continue
             yield f"data: {json.dumps(chunk_obj({'content': token}, None))}\n\n"
         yield f"data: {json.dumps(chunk_obj({}, 'stop'))}\n\n"
         yield "data: [DONE]\n\n"
@@ -330,20 +366,20 @@ async def chat_completions(request: ChatCompletionRequest):
         else:
             turns.append({"role": m.role, "content": m.content})
     prompt = flatten_conversation(system, turns)
-    if not prompt.strip() and not request.tools:
+    files = pull_files(turns[-1:])
+    if not prompt.strip() and not request.tools and not files:
         raise HTTPException(status_code=400, detail="empty prompt")
+    if files and not prompt.strip():
+        prompt = "Describe the attached file."
     model = resolve_model(request.model)
-
     def _tname(t: dict) -> str:
         return (t.get("function") or {}).get("name") or t.get("name") or "?"
-
     logger.info(
         "REQ /v1/chat/completions model=%s->%s stream=%s msgs=%d prompt_len=%d tools=[%s] last_user=%r",
         request.model, model, request.stream, len(turns), len(prompt),
         ",".join(_tname(t) for t in (request.tools or [])),
         (json.dumps(turns[-1]["content"], ensure_ascii=False)[:160] if turns else ""),
     )
-
     if TOOL_ROUTING and request.tools and not has_tool_result(turns):
         routed = route_intent(turns, request.tools)
         if routed is not None:
@@ -371,17 +407,14 @@ async def chat_completions(request: ChatCompletionRequest):
                 }],
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             }
-
     session = await get_session(model)
-    rewrite = build_rewrite(model=model, reasoning_effort=request.reasoning_effort, duckai=request.duckai)
-
+    rewrite = build_rewrite(model=model, reasoning_effort=request.reasoning_effort, duckai=request.duckai, search=bool(request.web_search))
     if request.stream:
         return StreamingResponse(
-            _openai_stream(session, prompt, model, _id(), rewrite), media_type="text/event-stream"
+            _openai_stream(session, prompt, model, _id(), rewrite, files), media_type="text/event-stream"
         )
-
     try:
-        result = await session.send(prompt, rewrite=rewrite)
+        result = await session.send(prompt, rewrite=rewrite, files=files)
     except DuckAIRateLimit as e:
         raise HTTPException(status_code=429, detail=str(e))
     except DuckAIError as e:
@@ -436,6 +469,10 @@ async def openai_responses(request: Request):
     model = resolve_model(raw.get("model"))
     tools = raw.get("tools") or []
     prompt = _responses_input_text(raw.get("input"))
+    inp = raw.get("input")
+    files = pull_files(inp[-1:]) if isinstance(inp, list) else []
+    if files and not prompt:
+        prompt = "Describe the attached file."
     if TOOL_ROUTING and tools:
         resp_items = raw.get("input") or []
         route_msgs = []
@@ -475,12 +512,13 @@ async def openai_responses(request: Request):
         model=model,
         reasoning_effort=reasoning.get("effort") if isinstance(reasoning, dict) else None,
         duckai=raw.get("duckai"),
+        search=bool(raw.get("web_search")),
     )
     resp_id = f"resp_{uuid4().hex[:24]}"
 
     if not stream:
         try:
-            result = await session.send(prompt, rewrite=rewrite)
+            result = await session.send(prompt, rewrite=rewrite, files=files)
         except DuckAIRateLimit as e:
             raise HTTPException(status_code=429, detail=str(e))
         except DuckAIError as e:
@@ -521,7 +559,9 @@ async def openai_responses(request: Request):
     async def _resp_stream():
         yield f"data: {json.dumps({'type': 'response.created', 'response': {'id': resp_id, 'object': 'response', 'status': 'in_progress', 'model': model, 'output': []}})}\n\n"
         try:
-            async for token in session.send_stream(prompt, rewrite=rewrite):
+            async for token in session.send_stream(prompt, rewrite=rewrite, files=files):
+                if isinstance(token, Thought):
+                    continue
                 yield f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': token})}\n\n"
         except (DuckAIRateLimit, DuckAIError) as e:
             yield f"data: {json.dumps({'type': 'error', 'error': {'message': str(e), 'type': 'server_error'}})}\n\n"
@@ -630,6 +670,9 @@ async def anthropic_messages(request: Request):
     tools = raw.get("tools") or []
     messages = raw.get("messages") or []
     prompt = build_anthropic_prompt(system, messages)
+    files = pull_files(messages[-1:])
+    if files and not prompt.strip():
+        prompt = "Describe the attached file."
     if TOOL_ROUTING and tools and not has_tool_result(messages):
         routed = route_intent(messages, tools)
         if routed is not None:
@@ -643,11 +686,12 @@ async def anthropic_messages(request: Request):
         model=model,
         thinking=isinstance(thinking, dict) and thinking.get("type") in ("enabled", "adaptive"),
         duckai=raw.get("duckai"),
+        search=bool(raw.get("web_search")),
     )
     msg_id = f"msg_{uuid4().hex[:24]}"
     if not stream:
         try:
-            result = await session.send(prompt, rewrite=rewrite)
+            result = await session.send(prompt, rewrite=rewrite, files=files)
         except DuckAIRateLimit as e:
             return _anthropic_error(429, "rate_limit_error", str(e))
         except DuckAIError as e:
@@ -674,7 +718,9 @@ async def anthropic_messages(request: Request):
             "content_block": {"type": "text", "text": ""},
         })
         try:
-            async for token in session.send_stream(prompt, rewrite=rewrite):
+            async for token in session.send_stream(prompt, rewrite=rewrite, files=files):
+                if isinstance(token, Thought):
+                    continue
                 yield _sse("content_block_delta", {
                     "type": "content_block_delta",
                     "index": 0,
@@ -706,7 +752,6 @@ def _anthropic_error(status: int, etype: str, message: str):
         status_code=status,
         content={"type": "error", "error": {"type": etype, "message": message}},
     )
-
 
 _IMAGES: dict = {}
 _IMAGE_CAP = 50
@@ -779,4 +824,3 @@ async def health():
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=PORT)
-  

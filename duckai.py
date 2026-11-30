@@ -7,6 +7,7 @@ import re
 import urllib.request
 from typing import AsyncIterator, List, Optional
 from playwright.async_api import async_playwright
+import stats
 
 logger = logging.getLogger("duckai")
 BASE = os.getenv("DUCKAI_BASE", "https://duck.ai")
@@ -16,7 +17,6 @@ REAL_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
 )
-
 MODEL_LABELS = {
     "gpt-6-luna": "GPT-6 Luna",
     "gpt-5.6-terra": "GPT-5.6 Terra",
@@ -29,9 +29,7 @@ MODEL_LABELS = {
     "tinfoil/gpt-oss-120b": "gpt-oss 120B",
     "tinfoil/gemma4-31b": "Gemma 4 31B",
 }
-
 DEFAULT_MODEL = "gpt-6-luna"
-
 MODEL_ALIASES = {
     "gpt-6": "gpt-6-luna",
     "gpt-5.6": "gpt-6-luna",
@@ -57,7 +55,6 @@ MODEL_ALIASES = {
     "gpt-image-2": "gpt-6-luna",
     "dall-e-3": "gpt-6-luna",
 }
-
 MODEL_FAMILY = {
     "gpt-6": "gpt-6-luna",
     "gpt-5.6": "gpt-6-luna",
@@ -90,7 +87,6 @@ def resolve_model(name: str | None) -> str:
         if low.startswith(fam):
             return MODEL_FAMILY[fam]
     return n
-
 
 _LIVE_MODELS: dict = {}
 
@@ -136,7 +132,6 @@ class DuckAIRateLimit(DuckAIError):
 class _Null:
     banned = False
 
-
 _NULL = _Null()
 
 
@@ -156,7 +151,6 @@ def _normalize_proxy(proxy: str | None) -> dict:
         out["username"] = m.group("user")
         out["password"] = m.group("pwd") or ""
     return out
-
 
 _INIT_SCRIPT = r"""
 Object.defineProperty(navigator,'webdriver',{get:()=>undefined});
@@ -218,7 +212,6 @@ _POLL_JS = r"""
 }
 """
 
-
 _models_js = r"""
 async () => {
   const r = await fetch('/duckchat/v1/models', {headers: {accept: 'application/json'}});
@@ -243,15 +236,25 @@ def _parse_event(line: str) -> Optional[dict]:
     return obj if isinstance(obj, dict) else None
 
 
+class Thought(str):
+    pass
+
+
+def _thought(ev: dict) -> Optional[str]:
+    if ev.get("role") != "reasoning":
+        return None
+    st = ev.get("state")
+    if st == "text-delta":
+        return ev.get("text") or None
+    if st == "part-start" and ev.get("partIndex"):
+        return "\n\n"
+    return None
+
+
 _REWRITE_OK = True
-
-
 _PROMPT_FALLBACK_LIMIT = 12000
-
-
 WARM_MIN = float(os.getenv("DUCKAI_WARM_MIN", "2.0"))
 WARM_MAX = float(os.getenv("DUCKAI_WARM_MAX", "7.0"))
-
 PREWARM = os.getenv("DUCKAI_PREWARM", "1") not in ("0", "false", "False")
 
 
@@ -364,7 +367,7 @@ class _BrowserSession:
         status = res["status"]
         text = res["text"]
         if status == 418 or "ERR_BN_LIMIT" in text:
-            raise DuckAIRateLimit("Duck.ai ERR_BN_LIMIT on models fetch (IP/fingerprint banned)")
+            raise DuckAIRateLimit("duck.ai ERR_BN_LIMIT on models fetch (ip/fingerprint banned)")
         if status != 200:
             raise DuckAIError(f"models endpoint returned {status}")
         try:
@@ -388,15 +391,57 @@ class _BrowserSession:
         new_text = tail[marks[0].end():].strip()
         return new_text or None
 
-    async def _trigger_send(self, page, prompt: str) -> None:
+    async def _open_chooser(self, page):
+        main_btn = await page.query_selector('[data-testid="duckai-attach-button"]')
+        if main_btn is not None:
+            try:
+                async with page.expect_file_chooser(timeout=3000) as fc:
+                    await main_btn.click(force=True)
+                return await fc.value
+            except Exception:
+                pass
+        hints = ("attach", "upload", "photo", "file", "image", "add")
+        for btn in await page.query_selector_all("button"):
+            a = ((await btn.get_attribute("aria-label")) or "").lower()
+            t = ((await btn.inner_text()) or "").strip()
+            if not (any(h in a for h in hints) or t == "+"):
+                continue
+            try:
+                async with page.expect_file_chooser(timeout=2500) as fc:
+                    await btn.click(force=True)
+                return await fc.value
+            except Exception:
+                pass
+            entry = page.get_by_text(re.compile(r"photo|file|upload|attach|image", re.I)).first
+            try:
+                async with page.expect_file_chooser(timeout=2500) as fc:
+                    await entry.click(force=True, timeout=1500)
+                return await fc.value
+            except Exception:
+                await page.keyboard.press("Escape")
+        raise DuckAIError("duck.ai attach control not found (page layout changed)")
+
+    async def _attach(self, page, files) -> None:
+        for f in files:
+            item = {"name": f["name"], "mimeType": f["mime"], "buffer": f["data"]}
+            inp = await page.query_selector("input[type=file][name=upload], input[type=file]")
+            if inp is not None:
+                await inp.set_input_files(item)
+            else:
+                chooser = await self._open_chooser(page)
+                await chooser.set_files(item)
+            await page.wait_for_timeout(800 + min(len(f["data"]) // 1000, 5000))
+
+    async def _trigger_send(self, page, prompt: str, files=None) -> None:
         ta = await page.query_selector("textarea")
         if ta is None:
             raise DuckAIError("duck.ai textarea not found (page layout changed)")
+        if files:
+            await self._attach(page, files)
         raw = await ta.get_attribute("maxlength")
         limit = int(raw) if raw and raw.isdigit() and int(raw) > 0 else _PROMPT_FALLBACK_LIMIT
         if len(prompt) > limit:
-            logger.warning("prompt %d chars exceeds duck.ai limit %d; truncating (head+tail kept)",
-                           len(prompt), limit)
+            logger.warning("prompt %d chars exceeds duck.ai limit %d; truncating (head+tail kept)", len(prompt), limit)
             prompt = _clamp_prompt(prompt, limit)
         await ta.click()
         await ta.fill(prompt)
@@ -428,7 +473,7 @@ class _BrowserSession:
                     logger.info("accepted duck.ai terms card")
                     return
 
-    async def _iter_events(self, prompt: str, timeout: float, rewrite: Optional[dict]) -> AsyncIterator[dict]:
+    async def _iter_events(self, prompt: str, timeout: float, rewrite: Optional[dict], files=None) -> AsyncIterator[dict]:
         global _REWRITE_OK
         page_alive = self.page is not None and not self.page.is_closed()
         text = None
@@ -444,11 +489,10 @@ class _BrowserSession:
 
         await page.evaluate(_RESET_JS, rewrite if (rewrite and _REWRITE_OK) else None)
         try:
-            await self._trigger_send(page, text)
+            await self._trigger_send(page, text, files)
         except Exception:
             await self._drop_page()
             raise
-
         buf = ""
         idx = 0
         saw_data = False
@@ -468,6 +512,8 @@ class _BrowserSession:
                 self._raise_err(st["err"])
             new = st.get("text") or ""
             if new:
+                if not saw_data and rewrite:
+                    logger.info("rewrite %s: %s", "applied" if st.get("rewriteApplied") else "NOT applied", rewrite)
                 saw_data = True
                 buf += new
                 while "\n" in buf:
@@ -489,26 +535,39 @@ class _BrowserSession:
         await self._drop_page()
         raise DuckAIError("timed out waiting for Duck.ai reply")
 
-    async def send_stream_ui(self, prompt: str, timeout: float = 120.0, rewrite: Optional[dict] = None) -> AsyncIterator[str]:
-        for attempt in (0, 1):
-            try:
-                async with self._lock:
-                    async for ev in self._iter_events(prompt, timeout, rewrite):
-                        msg = ev.get("message")
-                        if msg:
-                            yield msg
-                return
-            except _RewriteRejected:
-                if attempt == 0 and rewrite:
-                    continue
-                raise
+    async def send_stream_ui(self, prompt: str, timeout: float = 120.0, rewrite: Optional[dict] = None, files=None) -> AsyncIterator[str]:
+        out = 0
+        try:
+            for attempt in (0, 1):
+                try:
+                    async with self._lock:
+                        async for ev in self._iter_events(prompt, timeout, rewrite, files):
+                            th = _thought(ev)
+                            if th:
+                                yield Thought(th)
+                                continue
+                            msg = ev.get("message")
+                            if msg:
+                                out += len(msg)
+                                yield msg
+                            elif ev.get("role") == "tool-invocation":
+                                logger.info("duck tool: %s %s %s", ev.get("state"), ev.get("toolName"), str(ev.get("toolArguments"))[:150])
+                    if not out:
+                        logger.warning("duck.ai stream ended with no answer text")
+                    return
+                except _RewriteRejected:
+                    if attempt == 0 and rewrite:
+                        continue
+                    raise
+        finally:
+            stats.add(len(prompt), out)
 
-    async def send_ui(self, prompt: str, timeout: float = 120.0, rewrite: Optional[dict] = None) -> str:
+    async def send_ui(self, prompt: str, timeout: float = 120.0, rewrite: Optional[dict] = None, files=None) -> str:
         parts: List[str] = []
-        async for tok in self.send_stream_ui(prompt, timeout, rewrite):
-            parts.append(tok)
+        async for tok in self.send_stream_ui(prompt, timeout, rewrite, files):
+            if not isinstance(tok, Thought):
+                parts.append(tok)
         return "".join(parts)
-
     _IMAGE_INSTRUCTION = (
         "请直接调用图像生成工具，根据以下描述生成一张图片，不要反问、不要解释过程。"
         "图像描述：{prompt}{size_hint}"
@@ -531,7 +590,6 @@ class _BrowserSession:
                 pass
         instruction = self._IMAGE_INSTRUCTION.format(prompt=prompt, size_hint=hint)
         rewrite = {"model": rewrite_model} if rewrite_model else None
-
         result = {"b64": None, "title": None, "gen_prompt": None, "text": ""}
         for attempt in (0, 1):
             try:
@@ -556,6 +614,7 @@ class _BrowserSession:
                 if attempt == 0 and rewrite:
                     continue
                 raise
+        stats.add(len(instruction), len(result["text"]))
         if not result["b64"]:
             raise DuckAIError("Duck.ai returned no image (the model may have answered in text)")
         return result
@@ -645,14 +704,14 @@ class DuckAISession:
             raise DuckAIRateLimit("all sessions failed (Duck.ai ban)")
         return await (await self._session_for(idx)).fetch_models()
 
-    async def send(self, prompt: str, rewrite: Optional[dict] = None, max_rotations: int = 2) -> str:
+    async def send(self, prompt: str, rewrite: Optional[dict] = None, max_rotations: int = 2, files=None) -> str:
         last_err: Optional[Exception] = None
         for _ in range(max(1, max_rotations)):
             idx = self._next_proxy_index()
             if idx is None:
                 raise DuckAIRateLimit("all sessions failed (Duck.ai ban)")
             try:
-                return await (await self._session_for(idx)).send_ui(prompt, self.timeout, rewrite)
+                return await (await self._session_for(idx)).send_ui(prompt, self.timeout, rewrite, files)
             except DuckAIRateLimit as e:
                 last_err = e
                 self._sessions.get(idx).banned = True
@@ -664,14 +723,14 @@ class DuckAISession:
                 raise DuckAIError(f"browser transport failed: {e}")
         raise last_err or DuckAIRateLimit("all sessions failed")
 
-    async def send_stream(self, prompt: str, rewrite: Optional[dict] = None, max_rotations: int = 2) -> AsyncIterator[str]:
+    async def send_stream(self, prompt: str, rewrite: Optional[dict] = None, max_rotations: int = 2, files=None) -> AsyncIterator[str]:
         last_err: Optional[Exception] = None
         for _ in range(max(1, max_rotations)):
             idx = self._next_proxy_index()
             if idx is None:
                 raise DuckAIRateLimit("all sessions failed (Duck.ai ban)")
             try:
-                async for tok in (await self._session_for(idx)).send_stream_ui(prompt, self.timeout, rewrite):
+                async for tok in (await self._session_for(idx)).send_stream_ui(prompt, self.timeout, rewrite, files):
                     yield tok
                 return
             except DuckAIRateLimit as e:
@@ -690,7 +749,7 @@ class DuckAISession:
         for _ in range(max(1, max_rotations)):
             idx = self._next_proxy_index()
             if idx is None:
-                raise DuckAIRateLimit("all sessions failed (Duck.ai ban)")
+                raise DuckAIRateLimit("all sessions failed (duck.ai ban)")
             try:
                 return await (await self._session_for(idx)).send_image_ui(
                     prompt, timeout=180.0, size=size, rewrite_model=self.model

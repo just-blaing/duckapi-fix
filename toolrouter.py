@@ -91,7 +91,6 @@ def _webfetch_args(text: str) -> Optional[dict]:
         return {"url": m.group(1)}
     return None
 
-
 _INTENTS = {
     "Read": _read_args,
     "Write": _write_args,
@@ -138,11 +137,9 @@ def route_intent(messages: List[dict], tools: List[dict]) -> Optional[RoutedTool
             name = t.get("name")
         if name:
             client_tool_names.add(name)
-
     text = _last_user_text(messages)
     if not text.strip():
         return None
-
     order = ["Read", "Glob", "Grep", "Write", "Edit", "WebFetch", "Bash"]
     for name in order:
         if name not in client_tool_names or name not in _INTENTS:

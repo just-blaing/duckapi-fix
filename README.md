@@ -21,12 +21,12 @@ we keep fixing bugs and adding new stuff, see "what's new" below.
 ## what's new
 
 - thinking is visible in the dashboard chat (only where duck.ai sends it as text, gpt without search sends it encrypted)
-- files and web search work through the api, not only in the dashboard
 - status, usage and logs refresh every second
 - log limit picker: 50 / 100 / 200 / 300 / 500
 - polling requests no longer fill the logs
 - logs say if the thinking setting reached duck.ai (`rewrite applied`) and when an answer came back empty
 - status page shows if body rewrite got disabled (then effort and search are silently ignored)
+- supports [fcc](https://github.com/Alishahryar1/free-claude-code)
 
 ## run
 
